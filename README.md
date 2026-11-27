@@ -4,7 +4,7 @@ Servidor de atualização do OrbitraCode Desktop (Tauri 2). Sobe na VM3 pelo Dok
 
 O desktop consulta:
 
-- `GET /latest.json` — manifesto completo
+- `GET /latest.json` — manifesto completo. O APK Android lê este arquivo na abertura e, se a versão for maior, oferece o pacote `android-aarch64` (ou `android-universal`).
 - `GET /{target}/{arch}/{current_version}` — `204` quando não há pacote mais novo para aquela plataforma, ou o manifesto quando há
 - `GET /releases/<arquivo>` — o pacote (`.tar.gz`, AppImage, etc.)
 - `GET /health`
@@ -19,13 +19,17 @@ Os arquivos ficam no volume montado em `/data` (`latest.json` e `releases/`). Na
 
 ```json
 {
-  "version": "0.1.15",
+  "version": "0.1.16",
   "notes": "O que mudou.",
   "pub_date": "2026-11-26T23:00:00-03:00",
   "platforms": {
     "linux-x86_64": {
       "signature": "conteúdo do arquivo .sig",
       "url": "https://orbitracode-ota.83.149.90.200.sslip.io/releases/OrbitraCode_0.1.15_amd64.AppImage.tar.gz"
+    },
+    "android-aarch64": {
+      "signature": "",
+      "url": "https://orbitracode-ota.83.149.90.200.sslip.io/releases/OrbitraCode-0.1.16.apk"
     }
   }
 }
