@@ -1,8 +1,12 @@
 package server
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -10,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Manifest é o JSON que o updater do Tauri 2 compara com o app instalado.
@@ -18,6 +23,16 @@ type Manifest struct {
 	Notes     string              `json:"notes"`
 	PubDate   string              `json:"pub_date"`
 	Platforms map[string]Artifact `json:"platforms"`
+	Frontend  *FrontendChannel    `json:"frontend,omitempty"`
+}
+
+// FrontendChannel é o live update do bundle web (sem APK).
+type FrontendChannel struct {
+	Version    string `json:"version"`
+	AppVersion string `json:"app_version"`
+	URL        string `json:"url"`
+	SHA256     string `json:"sha256"`
+	Notes      string `json:"notes"`
 }
 
 // Artifact é o pacote assinado de uma plataforma (linux-x86_64, windows-x86_64, ...).
@@ -49,6 +64,9 @@ func Handler(dir string) http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(raw)
 	})
+	mux.HandleFunc("POST /api/releases", func(w http.ResponseWriter, r *http.Request) {
+		handlePublish(w, r, dir)
+	})
 	mux.HandleFunc("GET /{path...}", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.Trim(r.PathValue("path"), "/"), "/")
 		if len(parts) >= 1 && parts[0] == "releases" {
@@ -62,6 +80,142 @@ func Handler(dir string) http.Handler {
 		serveUpdate(w, r, dir, parts[0], parts[1], parts[2])
 	})
 	return mux
+}
+
+// publishMu serializa a escrita no latest.json (leitura-modificação-escrita atômica).
+var publishMu sync.Mutex
+
+// handlePublish recebe artefatos (bundle frontend ou APK) com token Bearer.
+// Sem OTA_PUBLISH_TOKEN configurado, a rota responde 404 (publicação desligada).
+// Campos multipart: file, channel (frontend|android-aarch64|android-universal|...),
+// version, app_version (só frontend), notes (opcional), base_url.
+func handlePublish(w http.ResponseWriter, r *http.Request, dir string) {
+	token := strings.TrimSpace(os.Getenv("OTA_PUBLISH_TOKEN"))
+	if token == "" {
+		http.NotFound(w, r)
+		return
+	}
+	given := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+	if subtle.ConstantTimeCompare([]byte(given), []byte(token)) != 1 {
+		http.Error(w, "não autorizado", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 300<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		http.Error(w, "multipart inválido ou grande demais", http.StatusBadRequest)
+		return
+	}
+	channel := strings.TrimSpace(r.FormValue("channel"))
+	version := strings.TrimSpace(r.FormValue("version"))
+	if !safeToken(channel) || !safeVersion(version) {
+		http.Error(w, "channel ou version inválidos", http.StatusBadRequest)
+		return
+	}
+	base := strings.TrimSuffix(strings.TrimSpace(r.FormValue("base_url")), "/")
+	if base == "" || (!strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://")) {
+		http.Error(w, "base_url precisa de http(s)", http.StatusBadRequest)
+		return
+	}
+	up, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "campo file obrigatório", http.StatusBadRequest)
+		return
+	}
+	defer up.Close()
+	var name string
+	if channel == "frontend" {
+		name = fmt.Sprintf("OrbitraCode-frontend-%s.zip", version)
+	} else {
+		name = fmt.Sprintf("OrbitraCode-%s.apk", version)
+	}
+	tmp, err := os.CreateTemp("", "ota-publish-*")
+	if err != nil {
+		http.Error(w, "temporário indisponível", http.StatusInternalServerError)
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), up); err != nil {
+		tmp.Close()
+		http.Error(w, "falha ao receber o arquivo", http.StatusBadGateway)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		http.Error(w, "falha ao receber o arquivo", http.StatusBadGateway)
+		return
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	releases := filepath.Join(dir, "releases")
+	if err := os.MkdirAll(releases, 0o755); err != nil {
+		http.Error(w, "volume indisponível", http.StatusInternalServerError)
+		return
+	}
+	dest, err := safeJoin(releases, name)
+	if err != nil {
+		http.Error(w, "nome inválido", http.StatusBadRequest)
+		return
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		raw, rerr := os.ReadFile(tmpName)
+		if rerr != nil || os.WriteFile(dest, raw, 0o644) != nil {
+			http.Error(w, "falha ao guardar o pacote", http.StatusInternalServerError)
+			return
+		}
+	}
+	notes := strings.TrimSpace(r.FormValue("notes"))
+	appVer := strings.TrimSpace(r.FormValue("app_version"))
+	url := base + "/releases/" + name
+	if err := bumpManifest(dir, channel, version, appVer, url, sum, notes); err != nil {
+		http.Error(w, "falha ao atualizar o manifesto", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok": true, "channel": channel, "version": version, "url": url, "sha256": sum,
+	})
+}
+
+// bumpManifest atualiza o canal no latest.json de forma atômica.
+func bumpManifest(dir, channel, version, appVer, url, sum, notes string) error {
+	publishMu.Lock()
+	defer publishMu.Unlock()
+	m, err := load(dir)
+	if err != nil {
+		return err
+	}
+	if channel == "frontend" {
+		m.Frontend = &FrontendChannel{
+			Version: version, AppVersion: appVer, URL: url, SHA256: sum, Notes: notes,
+		}
+	} else {
+		if m.Platforms == nil {
+			m.Platforms = map[string]Artifact{}
+		}
+		m.Platforms[channel] = Artifact{URL: url}
+		m.Version = version
+		if notes != "" {
+			m.Notes = notes
+		}
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "latest-*.json")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, filepath.Join(dir, "latest.json"))
 }
 
 func serveRelease(w http.ResponseWriter, r *http.Request, dir, name string) {
@@ -154,6 +308,24 @@ func safeJoin(root, name string) (string, error) {
 		return "", errors.New("caminho inválido")
 	}
 	return full, nil
+}
+
+// safeVersion aceita semver com build metadata (+f123 do canal frontend).
+func safeVersion(v string) bool {
+	if v == "" || len(v) > 64 {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-', r == '+':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func safeToken(v string) bool {
