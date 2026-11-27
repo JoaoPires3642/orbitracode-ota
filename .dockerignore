@@ -1,0 +1,4 @@
+.git
+releases
+*.AppImage
+*.sig

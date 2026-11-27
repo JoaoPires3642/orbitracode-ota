@@ -1,0 +1,9 @@
+/bin/
+*.AppImage
+*.msi
+*.exe
+*.dmg
+*.deb
+*.rpm
+*.sig
+/releases/
