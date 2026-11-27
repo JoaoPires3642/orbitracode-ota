@@ -9,6 +9,26 @@ O desktop consulta:
 - `GET /releases/<arquivo>` — o pacote (`.tar.gz`, AppImage, etc.)
 - `GET /health`
 
+## Canal frontend (live update sem APK)
+
+Além do APK inteiro, o manifesto carrega o canal `frontend`: um zip só com o bundle web (`dist/`). O app baixa e aplica sozinho — APK novo só é preciso quando muda Rust/nativo, permissões ou assinatura.
+
+```json
+{
+  "version": "0.1.17",
+  "platforms": { "android-aarch64": { "signature": "", "url": ".../OrbitraCode-0.1.17.apk" } },
+  "frontend": {
+    "version": "0.1.17+f124",
+    "app_version": "0.1.17",
+    "url": "https://orbitracode-ota.83.149.90.200.sslip.io/releases/frontend/OrbitraCode-frontend-0.1.17+f124.zip",
+    "sha256": "<sha256 do zip>",
+    "notes": "O que mudou no front."
+  }
+}
+```
+
+Regra do app: aplica se `frontend.version` for diferente da instalada **e** `frontend.app_version` for igual à versão do app. Sem `url`, sem update.
+
 Os arquivos ficam no volume montado em `/data` (`latest.json` e `releases/`). Na primeira subida, se o volume estiver vazio, o servidor copia o manifesto inicial (versão `0.1.14`, sem plataformas).
 
 ## Publicar uma versão
