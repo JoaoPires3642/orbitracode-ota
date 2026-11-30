@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Manifest é o JSON que o updater do Tauri 2 compara com o app instalado.
@@ -63,6 +64,9 @@ func Handler(dir string) http.Handler {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("GET /api/releases", func(w http.ResponseWriter, r *http.Request) {
+		handleListReleases(w, dir)
 	})
 	mux.HandleFunc("POST /api/releases", func(w http.ResponseWriter, r *http.Request) {
 		handlePublish(w, r, dir)
@@ -116,18 +120,13 @@ func handlePublish(w http.ResponseWriter, r *http.Request, dir string) {
 		http.Error(w, "base_url precisa de http(s)", http.StatusBadRequest)
 		return
 	}
-	up, _, err := r.FormFile("file")
+	up, hdr, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "campo file obrigatório", http.StatusBadRequest)
 		return
 	}
 	defer up.Close()
-	var name string
-	if channel == "frontend" {
-		name = fmt.Sprintf("OrbitraCode-frontend-%s.zip", version)
-	} else {
-		name = fmt.Sprintf("OrbitraCode-%s.apk", version)
-	}
+	name := artifactFilename(channel, version, hdr.Filename)
 	tmp, err := os.CreateTemp("", "ota-publish-*")
 	if err != nil {
 		http.Error(w, "temporário indisponível", http.StatusInternalServerError)
@@ -165,8 +164,9 @@ func handlePublish(w http.ResponseWriter, r *http.Request, dir string) {
 	}
 	notes := strings.TrimSpace(r.FormValue("notes"))
 	appVer := strings.TrimSpace(r.FormValue("app_version"))
+	sig := strings.TrimSpace(r.FormValue("signature"))
 	url := base + "/releases/" + name
-	if err := bumpManifest(dir, channel, version, appVer, url, sum, notes); err != nil {
+	if err := bumpManifest(dir, channel, version, appVer, url, sum, sig, notes); err != nil {
 		http.Error(w, "falha ao atualizar o manifesto", http.StatusInternalServerError)
 		return
 	}
@@ -176,13 +176,19 @@ func handlePublish(w http.ResponseWriter, r *http.Request, dir string) {
 }
 
 // bumpManifest atualiza o canal no latest.json de forma atômica.
-func bumpManifest(dir, channel, version, appVer, url, sum, notes string) error {
+func bumpManifest(dir, channel, version, appVer, url, sum, sig, notes string) error {
 	publishMu.Lock()
 	defer publishMu.Unlock()
 	m, err := load(dir)
 	if err != nil {
 		return err
 	}
+	loc, lerr := time.LoadLocation("America/Sao_Paulo")
+	if lerr != nil {
+		loc = time.FixedZone("BRT", -3*3600)
+	}
+	m.PubDate = time.Now().In(loc).Format(time.RFC3339)
+
 	if channel == "frontend" {
 		m.Frontend = &FrontendChannel{
 			Version: version, AppVersion: appVer, URL: url, SHA256: sum, Notes: notes,
@@ -191,7 +197,7 @@ func bumpManifest(dir, channel, version, appVer, url, sum, notes string) error {
 		if m.Platforms == nil {
 			m.Platforms = map[string]Artifact{}
 		}
-		m.Platforms[channel] = Artifact{URL: url}
+		m.Platforms[channel] = Artifact{Signature: sig, URL: url}
 		m.Version = version
 		if notes != "" {
 			m.Notes = notes
@@ -239,11 +245,61 @@ func serveUpdate(w http.ResponseWriter, r *http.Request, dir, target, arch, curr
 	}
 	key := target + "-" + arch
 	artifact, ok := manifest.Platforms[key]
+	if (!ok || strings.TrimSpace(artifact.URL) == "") && target == "android" {
+		if uni, uok := manifest.Platforms["android-universal"]; uok && strings.TrimSpace(uni.URL) != "" {
+			artifact = uni
+			ok = true
+		}
+	}
 	if !ok || strings.TrimSpace(artifact.URL) == "" || !newer(manifest.Version, current) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeJSON(w, http.StatusOK, manifest)
+}
+
+func artifactFilename(channel, version, orig string) string {
+	if channel == "frontend" {
+		return fmt.Sprintf("OrbitraCode-frontend-%s.zip", version)
+	}
+	if strings.HasPrefix(channel, "android") {
+		return fmt.Sprintf("OrbitraCode-%s.apk", version)
+	}
+	ext := strings.ToLower(filepath.Ext(orig))
+	switch ext {
+	case ".appimage", ".zip", ".gz", ".msi", ".exe", ".dmg", ".deb", ".rpm", ".apk":
+		return fmt.Sprintf("OrbitraCode-%s-%s%s", channel, version, ext)
+	default:
+		return fmt.Sprintf("OrbitraCode-%s-%s.bin", channel, version)
+	}
+}
+
+func handleListReleases(w http.ResponseWriter, dir string) {
+	manifest, _ := load(dir)
+	type fileEntry struct {
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+	}
+	var files []fileEntry
+	if entries, err := os.ReadDir(filepath.Join(dir, "releases")); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			var sz int64
+			if info, ierr := e.Info(); ierr == nil {
+				sz = info.Size()
+			}
+			files = append(files, fileEntry{Name: e.Name(), Size: sz})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":   manifest.Version,
+		"pub_date":  manifest.PubDate,
+		"platforms": manifest.Platforms,
+		"frontend":  manifest.Frontend,
+		"files":     files,
+	})
 }
 
 func load(dir string) (Manifest, error) {
